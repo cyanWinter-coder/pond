@@ -519,3 +519,32 @@ func TestSubpoolRecoversAfterGoexit(t *testing.T) {
 		})
 	}
 }
+
+// TestSubpoolGoexitTaskSettlesWithoutStop ensures a Goexit task running on a
+// subpool settles its future even when neither the subpool nor the parent is stopped.
+func TestSubpoolGoexitTaskSettlesWithoutStop(t *testing.T) {
+	parent := NewPool(2)
+	defer parent.StopAndWait()
+	subpool := parent.NewSubpool(1)
+
+	goexitTask := subpool.Submit(func() {
+		runtime.Goexit()
+	})
+
+	// Subsequent work must still be served after the worker was replaced.
+	nextTask := subpool.SubmitErr(func() error { return nil })
+	assert.Equal(t, nil, nextTask.Wait())
+
+	settled := make(chan error, 1)
+	go func() {
+		settled <- goexitTask.Wait()
+	}()
+	select {
+	case err := <-settled:
+		assert.Equal(t, ErrPoolStopped, err)
+	case <-time.After(time.Second):
+		t.Fatal("subpool goexit task future never settled")
+	}
+
+	subpool.StopAndWait()
+}

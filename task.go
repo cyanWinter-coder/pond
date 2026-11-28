@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"sync/atomic"
 )
 
 var ErrPanic = errors.New("task panicked")
@@ -16,11 +17,29 @@ type wrappedTask[R any, C func(error) | func(R, error)] struct {
 	callback      C
 	ctx           context.Context
 	panicRecovery bool
+	// settled guarantees the completion callback is invoked exactly once, even when
+	// the task terminates abnormally (e.g. runtime.Goexit) before reaching the
+	// normal settlement point.
+	settled atomic.Bool
 }
 
-func (t wrappedTask[R, C]) Run() error {
+func (t *wrappedTask[R, C]) Run() (err error) {
 	var result R
-	var err error
+
+	// Abnormal termination (runtime.Goexit) unwinds the stack without returning,
+	// which would otherwise skip settlement and leave the task's future pending
+	// forever. Settle from the deferred path on the way out so every task reaches
+	// exactly one terminal state. The settled flag makes this idempotent with the
+	// normal settlement below.
+	defer func() {
+		if !t.settled.CompareAndSwap(false, true) {
+			return
+		}
+		if err == nil {
+			err = ErrPoolStopped
+		}
+		t.settle(result, err)
+	}()
 
 	if t.ctx != nil {
 		if ctxErr := t.ctx.Err(); ctxErr != nil {
@@ -32,6 +51,14 @@ func (t wrappedTask[R, C]) Run() error {
 		result, err = invokeTask[R](t.task, t.panicRecovery)
 	}
 
+	if t.settled.CompareAndSwap(false, true) {
+		t.settle(result, err)
+	}
+
+	return err
+}
+
+func (t *wrappedTask[R, C]) settle(result R, err error) {
 	switch c := any(t.callback).(type) {
 	case func(error):
 		c(err)
@@ -40,8 +67,6 @@ func (t wrappedTask[R, C]) Run() error {
 	default:
 		panic(fmt.Sprintf("unsupported callback type: %#v", t.callback))
 	}
-
-	return err
 }
 
 func wrapTask[R any, C func(error) | func(R, error)](task any, callback C, ctx context.Context, panicRecovery bool) func() error {

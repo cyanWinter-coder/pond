@@ -113,28 +113,30 @@ func (g *abstractTaskGroup[T, E, O]) submit(task any) {
 
 	g.taskWaitGroup.Add(1)
 
-	err := g.pool.submit(func() error {
+	err := g.pool.submit(func() (err error) {
 		defer g.taskWaitGroup.Done()
 
-		// Check if the context has been cancelled to prevent running tasks that are not needed
-		if err := g.future.Context().Err(); err != nil {
-			// Wrap the error with the context canceled error to reflect that the task was canceled.
-			err = errors.Join(ErrContextCanceled, err)
+		var output O
 
+		// Settle the composite future from a deferred path so an abnormal
+		// termination (e.g. runtime.Goexit) still records a terminal result.
+		// This closure resolves the task exactly once for every exit path.
+		defer func() {
 			g.futureResolver(index, &result[O]{
-				Err: err,
+				Output: output,
+				Err:    err,
 			}, err)
+		}()
 
+		// Check if the context has been cancelled to prevent running tasks that are not needed
+		if ctxErr := g.future.Context().Err(); ctxErr != nil {
+			// Wrap the error with the context canceled error to reflect that the task was canceled.
+			err = errors.Join(ErrContextCanceled, ctxErr)
 			return err
 		}
 
 		// Invoke the task
-		output, err := invokeTask[O](task, g.pool.panicRecovery)
-
-		g.futureResolver(index, &result[O]{
-			Output: output,
-			Err:    err,
-		}, err)
+		output, err = invokeTask[O](task, g.pool.panicRecovery)
 
 		return err
 	}, g.pool.nonBlocking)

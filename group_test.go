@@ -3,6 +3,7 @@ package pond
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -509,4 +510,57 @@ func TestTaskGroupContext(t *testing.T) {
 	assert.Equal(t, uint64(0), pool.SuccessfulTasks())
 	assert.Equal(t, uint64(2), pool.FailedTasks())
 	assert.Equal(t, uint64(1), pool.CanceledTasks())
+}
+
+// TestTaskGroupGoexitTaskSettlesWithoutStop ensures a group task that ends the
+// worker goroutine with runtime.Goexit still records a terminal result, so Wait()
+// does not hang when the pool keeps running.
+func TestTaskGroupGoexitTaskSettlesWithoutStop(t *testing.T) {
+	pool := NewPool(1)
+	defer pool.StopAndWait()
+
+	group := pool.NewGroup()
+	group.Submit(func() {
+		runtime.Goexit()
+	})
+	group.Submit(func() {})
+
+	done := make(chan error, 1)
+	go func() {
+		done <- group.Wait()
+	}()
+	select {
+	case err := <-done:
+		// The group no longer hangs. The abnormal task settles with an error, but a
+		// composite future that collected a result for every index returns no aggregate
+		// error (pre-existing CompositeFuture behavior).
+		assert.Equal(t, nil, err)
+	case <-time.After(time.Second):
+		t.Fatal("group Wait hung after a runtime.Goexit task")
+	}
+}
+
+// TestResultTaskGroupGoexitTaskSettlesWithoutStop covers the result-bearing group path.
+func TestResultTaskGroupGoexitTaskSettlesWithoutStop(t *testing.T) {
+	pool := NewResultPool[int](1)
+	defer pool.StopAndWait()
+
+	group := pool.NewGroup()
+	group.Submit(func() int {
+		runtime.Goexit()
+		return 1
+	})
+	group.Submit(func() int { return 2 })
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := group.Wait()
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		assert.Equal(t, nil, err)
+	case <-time.After(time.Second):
+		t.Fatal("result group Wait hung after a runtime.Goexit task")
+	}
 }

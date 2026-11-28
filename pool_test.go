@@ -995,3 +995,64 @@ func TestPoolWaitingTasksUnderLoad(t *testing.T) {
 		}
 	}
 }
+
+// TestPoolGoexitTaskSettlesWithoutStop ensures a task that terminates the worker
+// goroutine with runtime.Goexit still settles its future exactly once, even when
+// the pool keeps running. Previously the completion callback was skipped and the
+// future remained pending until the pool was stopped.
+func TestPoolGoexitTaskSettlesWithoutStop(t *testing.T) {
+	pool := NewPool(1)
+	defer pool.StopAndWait()
+
+	goexitTask := pool.Submit(func() {
+		runtime.Goexit()
+	})
+
+	// A later task proves the worker was replaced and the pool kept serving work.
+	nextTask := pool.SubmitErr(func() error { return nil })
+	assert.Equal(t, nil, nextTask.Wait())
+
+	settled := make(chan error, 1)
+	go func() {
+		settled <- goexitTask.Wait()
+	}()
+
+	select {
+	case err := <-settled:
+		// The abnormal exit is reported with the same sentinel as a stopped pool.
+		assert.Equal(t, ErrPoolStopped, err)
+	case <-time.After(time.Second):
+		t.Fatal("goexit task future never settled while the pool kept running")
+	}
+
+	// Repeated waits must return the same terminal result (single settlement).
+	assert.Equal(t, ErrPoolStopped, goexitTask.Wait())
+}
+
+// TestPoolGoexitTaskSettlesResult ensures result-bearing tasks settle on Goexit too.
+func TestPoolGoexitTaskSettlesResult(t *testing.T) {
+	pool := NewResultPool[int](1)
+	defer pool.StopAndWait()
+
+	goexitTask := pool.Submit(func() int {
+		runtime.Goexit()
+		return 42
+	})
+
+	nextTask := pool.Submit(func() int { return 7 })
+	value, err := nextTask.Wait()
+	assert.Equal(t, nil, err)
+	assert.Equal(t, 7, value)
+
+	settled := make(chan error, 1)
+	go func() {
+		_, e := goexitTask.Wait()
+		settled <- e
+	}()
+	select {
+	case err := <-settled:
+		assert.Equal(t, ErrPoolStopped, err)
+	case <-time.After(time.Second):
+		t.Fatal("goexit result task future never settled")
+	}
+}
