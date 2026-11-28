@@ -379,6 +379,67 @@ func TestTaskGroupDone(t *testing.T) {
 	assert.Equal(t, int32(5), executedCount.Load())
 }
 
+func TestResultTaskGroupDoneClosesWhenBranchNeverSettles(t *testing.T) {
+	pool := NewResultPool[string](2)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	group := pool.NewGroupContext(ctx)
+
+	// One branch completes and commits its result, the other never settles.
+	group.Submit(func() string {
+		return "output1"
+	})
+	group.Submit(func() string {
+		<-ctx.Done()
+		return "output2"
+	})
+
+	done := group.Done()
+
+	// The caller gives up waiting for the stuck branch.
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		cancel()
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(250 * time.Millisecond):
+		t.Fatal("group.Done blocked after context cancellation with a branch that never settles")
+	}
+
+	// Wait must surface the explicit failure state while preserving the
+	// snapshot committed before cancellation.
+	results, err := group.Wait()
+
+	assert.Equal(t, context.Canceled, err)
+	assert.Equal(t, 2, len(results))
+	assert.Equal(t, "output1", results[0])
+	assert.Equal(t, "", results[1])
+}
+
+func TestTaskGroupStopRejectsLateResolutions(t *testing.T) {
+	pool := NewPool(10)
+
+	group := pool.NewGroup()
+
+	group.Stop()
+
+	// Submissions after termination must resolve to the stopped failure state
+	// instead of being recorded as successful results.
+	err := group.Submit(func() {}).Wait()
+
+	assert.Equal(t, ErrGroupStopped, err)
+
+	select {
+	case <-group.Done():
+	case <-time.After(250 * time.Millisecond):
+		t.Fatal("group.Done blocked after the group was stopped")
+	}
+}
+
 func TestTaskGroupMetrics(t *testing.T) {
 	pool := NewPool(1)
 
